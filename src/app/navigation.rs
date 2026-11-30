@@ -2,6 +2,8 @@ use super::*;
 
 /// How many entries Recent Downloads shows
 const RECENT_DOWNLOADS: usize = 100;
+/// How many files Recent shows
+const RECENT_FILES: usize = 10;
 
 impl App {
     // ================= navigation =================
@@ -93,7 +95,8 @@ impl App {
         self.fwd_btn.set_sensitive(can_fwd);
         *self.previewed.borrow_mut() = None;
         self.preview.clear();
-        let keep = matches!(loc, Loc::RecentDownloads);
+        let recent = matches!(&loc, Loc::Dir(f) if f.uri() == "recent:///");
+        let keep = recent || matches!(loc, Loc::RecentDownloads);
         if self.keep_order.replace(keep) != keep {
             self.sorter.changed(gtk::SorterChange::Different);
         }
@@ -102,6 +105,14 @@ impl App {
         }
 
         let new_query = match &loc {
+            Loc::Dir(f) if recent => {
+                self.dir_list.set_file(None::<&gio::File>);
+                let store = gio::ListStore::new::<gio::FileInfo>();
+                store.extend_from_slice(&crate::util::recent_files(RECENT_FILES));
+                self.filter_model.set_model(Some(&store));
+                self.up_btn.set_sensitive(f.parent().is_some());
+                String::new()
+            }
             Loc::Dir(f) => {
                 self.filter_model.set_model(Some(&self.dir_list));
                 self.dir_list.set_file(None::<&gio::File>);
