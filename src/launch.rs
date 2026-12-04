@@ -19,12 +19,20 @@ fn start(parent: &gtk::Window, app: &gio::AppInfo, file: &gio::File, status: &gt
     let ctx = WidgetExt::display(parent).app_launch_context();
     strip(&ctx);
     let launched = app.launch_uris_future(&[&file.uri()], Some(&ctx));
+    add_recent(file);
     let status = status.downgrade();
     glib::spawn_future_local(async move {
         if let (Err(e), Some(status)) = (launched.await, status.upgrade()) {
             status.set_text(&format!("Couldn't open: {}", e.message()));
         }
     });
+}
+
+/// Puts `file` in Recent, as GNOME Files does for what it opens (launching through GIO doesn't).
+pub fn add_recent(file: &gio::File) {
+    if file.path().is_some() {
+        gtk::RecentManager::default().add_item(&file.uri());
+    }
 }
 
 /// Opens `file` in its default app, or lets the user pick one when there is none.

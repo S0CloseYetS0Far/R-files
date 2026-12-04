@@ -521,6 +521,23 @@ pub fn recent_downloads(dir: &gio::File, limit: usize) -> Vec<gio::FileInfo> {
     v
 }
 
+/// What Recent shows: the `limit` files opened last, newest first (recent:/// itself lists them in no order).
+pub fn recent_files(limit: usize) -> Vec<gio::FileInfo> {
+    let dir = gio::File::for_uri("recent:///");
+    let attrs = format!("{ATTRS},recent::modified");
+    let Ok(en) = dir.enumerate_children(&attrs, gio::FileQueryInfoFlags::NONE, None::<&gio::Cancellable>) else {
+        return Vec::new();
+    };
+    let mut v: Vec<gio::FileInfo> = en.clone().flatten().filter(|i| i.file_type() != gio::FileType::Directory).collect();
+    v.sort_by_key(|i| std::cmp::Reverse(i.attribute_int64("recent::modified")));
+    v.truncate(limit);
+    for i in &v {
+        // The recent:/// entry, which "Remove from Recent" deletes
+        i.set_attribute_object("standard::file", &en.child(i));
+    }
+    v
+}
+
 pub fn infos_store(files: impl Iterator<Item = gio::File>) -> gio::ListStore {
     let store = gio::ListStore::new::<gio::FileInfo>();
     for f in files {

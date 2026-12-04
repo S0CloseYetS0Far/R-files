@@ -436,6 +436,16 @@ impl App {
             a.update_empty_view();
         });
         track(self.dir_list.upcast_ref(), id);
+        // Recent is a snapshot (see `recent_files`), so it reloads when a file is opened here or in another app
+        let a = Rc::downgrade(self);
+        let recent = gtk::RecentManager::default();
+        let id = recent.connect_changed(move |_| {
+            let Some(a) = a.upgrade() else { return };
+            if a.in_recent() {
+                a.reload();
+            }
+        });
+        track(recent.upcast_ref(), id);
 
         // Preview "Open" button and double-clicks inside the folder preview
         let a = Rc::downgrade(self);
