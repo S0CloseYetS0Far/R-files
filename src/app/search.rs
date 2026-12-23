@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::{Condvar, Mutex, OnceLock};
 
 impl App {
     // ================= search =================
@@ -92,7 +93,7 @@ fn search_progress_text(checked: usize, found: usize) -> String {
     format!("Searching… {} {files} checked, {} found", group_digits(checked as u64), group_digits(found as u64))
 }
 
-/// Recursive name search, run on a worker thread. Stops once `cancel` is set or a limit is reached, and
+/// Recursive search on several threads; blocks until they are done. Stops once `cancel` is set or a limit is reached, and
 /// says which.
 #[cfg(test)]
 fn search_walk(
@@ -115,50 +116,150 @@ fn search_walk_ex(
     lim: SearchLimits,
     progress: &SearchProgress,
 ) -> (Vec<PathBuf>, SearchEnd) {
-    let (max_results, max_visited) = (lim.max_results, lim.max_visited);
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    let mut visited = 0usize;
-    let skip: &[&str] = &["/proc", "/sys", "/dev", "/run", "/snap"];
-    while let Some(dir) = stack.pop() {
-        if cancel.load(AtomicOrdering::Relaxed) {
-            return (out, SearchEnd::Cancelled);
+    progress.checked.store(0, AtomicOrdering::Relaxed);
+    progress.found.store(0, AtomicOrdering::Relaxed);
+    let walk = SearchWalk {
+        q,
+        hidden,
+        cancel,
+        lim,
+        progress,
+        todo: Mutex::new((vec![SearchTask::Dir(root.to_path_buf())], 0)),
+        changed: Condvar::new(),
+        visited: AtomicUsize::new(0),
+        out: Mutex::new(Vec::new()),
+        end: OnceLock::new(),
+    };
+    // Many at once: most of a search is waiting for the disk, and an SSD answers many requests together
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).min(16);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| walk.work());
         }
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+    });
+    let end = walk.end.into_inner().unwrap_or(SearchEnd::Done);
+    (walk.out.into_inner().unwrap_or_else(|e| e.into_inner()), end)
+}
+
+enum SearchTask {
+    /// List this folder
+    Dir(PathBuf),
+    /// Look inside this file; its name didn't match
+    File(PathBuf),
+}
+
+/// One deep search, shared by its worker threads.
+struct SearchWalk<'a> {
+    q: &'a str,
+    hidden: bool,
+    cancel: &'a AtomicBool,
+    lim: SearchLimits,
+    progress: &'a SearchProgress,
+    /// Tasks not started yet, and how many are being worked on (those can still add more)
+    todo: Mutex<(Vec<SearchTask>, usize)>,
+    changed: Condvar,
+    visited: AtomicUsize,
+    out: Mutex<Vec<PathBuf>>,
+    /// Set when the search stops early; the workers then finish what they are doing and leave
+    end: OnceLock<SearchEnd>,
+}
+
+impl SearchWalk<'_> {
+    fn work(&self) {
+        let lock = || self.todo.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let task = {
+                let mut todo = lock();
+                loop {
+                    if self.end.get().is_some() {
+                        return;
+                    }
+                    if let Some(t) = todo.0.pop() {
+                        todo.1 += 1;
+                        break t;
+                    }
+                    if todo.1 == 0 {
+                        return;
+                    }
+                    todo = self.changed.wait(todo).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            let more = match task {
+                SearchTask::Dir(d) => self.list(&d),
+                SearchTask::File(f) => {
+                    if content_matches(&f, self.q, self.cancel) {
+                        self.found(f);
+                    }
+                    self.progress.checked.fetch_add(1, AtomicOrdering::Relaxed);
+                    Vec::new()
+                }
+            };
+            let mut todo = lock();
+            todo.0.extend(more);
+            todo.1 -= 1;
+            drop(todo);
+            self.changed.notify_all();
+        }
+    }
+
+    /// Checks the names in one folder. Returns what is left to do: its subfolders, and files to look inside.
+    fn list(&self, dir: &Path) -> Vec<SearchTask> {
+        const SKIP: [&str; 5] = ["/proc", "/sys", "/dev", "/run", "/snap"];
+        let mut more = Vec::new();
+        if self.stopped() {
+            return more;
+        }
+        let Ok(rd) = std::fs::read_dir(dir) else { return more };
         for e in rd.flatten() {
             // Checked per entry too: one folder can hold a huge number of files
-            if cancel.load(AtomicOrdering::Relaxed) {
-                return (out, SearchEnd::Cancelled);
+            if self.stopped() {
+                break;
             }
-            visited += 1;
-            progress.checked.store(visited, AtomicOrdering::Relaxed);
-            if visited > max_visited {
-                return (out, SearchEnd::VisitedLimit);
+            if self.visited.fetch_add(1, AtomicOrdering::Relaxed) >= self.lim.max_visited {
+                let _ = self.end.set(SearchEnd::VisitedLimit);
+                break;
             }
             let name = e.file_name();
             let name = name.to_string_lossy();
-            if !hidden && name.starts_with('.') {
+            let ft = e.file_type().ok();
+            let shown = self.hidden || !name.starts_with('.');
+            let hit = shown && name.to_lowercase().contains(self.q);
+            // A name match wins; only plain files (not links, pipes or devices) get their content read
+            if shown && !hit && self.lim.content && ft.is_some_and(|t| t.is_file()) {
+                more.push(SearchTask::File(e.path()));
                 continue;
             }
-            let path = e.path();
-            let ft = e.file_type().ok();
-            // A name match wins; only plain files (not links, pipes or devices) get their content read
-            let hit = name.to_lowercase().contains(q)
-                || (lim.content && ft.is_some_and(|t| t.is_file()) && content_matches(&path, q, cancel));
+            self.progress.checked.fetch_add(1, AtomicOrdering::Relaxed);
             if hit {
-                // Only a match past the limit means results were left out
-                if out.len() >= max_results {
-                    return (out, SearchEnd::ResultLimit);
-                }
-                out.push(path.clone());
-                progress.found.store(out.len(), AtomicOrdering::Relaxed);
+                self.found(e.path());
             }
-            if ft.is_some_and(|t| t.is_dir()) && !skip.iter().any(|s| path == Path::new(s)) {
-                stack.push(path);
+            if shown && ft.is_some_and(|t| t.is_dir()) {
+                let path = e.path();
+                if !SKIP.iter().any(|s| path == Path::new(s)) {
+                    more.push(SearchTask::Dir(path));
+                }
             }
         }
+        more
     }
-    (out, SearchEnd::Done)
+
+    fn found(&self, path: PathBuf) {
+        let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());
+        // Only a match past the limit means results were left out
+        if out.len() >= self.lim.max_results {
+            let _ = self.end.set(SearchEnd::ResultLimit);
+            return;
+        }
+        out.push(path);
+        self.progress.found.store(out.len(), AtomicOrdering::Relaxed);
+    }
+
+    fn stopped(&self) -> bool {
+        if self.cancel.load(AtomicOrdering::Relaxed) {
+            let _ = self.end.set(SearchEnd::Cancelled);
+        }
+        self.end.get().is_some()
+    }
 }
 
 /// Biggest plain text file whose content is searched.
@@ -326,6 +427,31 @@ mod content_search_tests {
         let (found, end) = search_walk_ex(&d, "zebra", false, &no, lim, &pr);
         assert_eq!((found, end), (vec![d.join("notes.txt")], SearchEnd::Done));
         assert_eq!((pr.checked.load(AtomicOrdering::Relaxed), pr.found.load(AtomicOrdering::Relaxed)), (2, 1));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Many folders and files at once: nothing is lost, doubled or miscounted between the threads.
+    #[test]
+    fn walk_is_complete_across_threads() {
+        let d = tmp("many");
+        for i in 0..60 {
+            let sub = d.join(format!("d{i}/deep"));
+            std::fs::create_dir_all(&sub).unwrap();
+            put(&sub, "hit.txt", b"has the zebra");
+            put(&sub, "zebra.txt", b"name only");
+            put(&sub, "miss.txt", b"nothing");
+        }
+        let no = AtomicBool::new(false);
+        let mut lim = SearchLimits { max_results: 120, max_visited: 300, content: true };
+        let pr = SearchProgress::default();
+        let (mut found, end) = search_walk_ex(&d, "zebra", false, &no, lim, &pr);
+        found.sort();
+        found.dedup();
+        assert_eq!((found.len(), end), (120, SearchEnd::Done));
+        assert_eq!(pr.checked.load(AtomicOrdering::Relaxed), 300); // 60 × (2 folders + 3 files)
+        lim.max_results = 119;
+        let (found, end) = search_walk_ex(&d, "zebra", false, &no, lim, &SearchProgress::default());
+        assert_eq!((found.len(), end), (119, SearchEnd::ResultLimit));
         let _ = std::fs::remove_dir_all(&d);
     }
 

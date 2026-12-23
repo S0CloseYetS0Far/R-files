@@ -31,7 +31,14 @@ const MAX_FILE_SIZE: i64 = 50 * 1024 * 1024;
 pub(crate) const MAX_FULL_DECODE_PIXELS: i64 = 40_000_000;
 /// Jobs handed to the workers at a time. The rest wait on the UI side,
 /// where it is known which tiles are on screen.
-const MAX_OUTSTANDING: usize = 3;
+fn max_outstanding() -> usize {
+    workers() + 1
+}
+/// Thumbnails made at the same time: half the cores, and at most 6 because each can take a few hundred MB.
+fn workers() -> usize {
+    static N: OnceLock<usize> = OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get() / 2).clamp(1, 6))
+}
 /// Remembered failures per session (cleared when it grows past this).
 const MAX_SKIP: usize = 4096;
 /// Existing thumbnails bigger than this are not trusted.
@@ -179,8 +186,7 @@ struct Queue {
 fn queue() -> &'static Queue {
     static Q: OnceLock<Queue> = OnceLock::new();
     Q.get_or_init(|| {
-        let workers = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1).clamp(1, 2);
-        for i in 0..workers {
+        for i in 0..workers() {
             let _ = std::thread::Builder::new()
                 .name(format!("rfiles-thumb{i}"))
                 .stack_size(512 * 1024)
@@ -289,7 +295,7 @@ fn process(job: &Job) -> Outcome {
     Outcome::Ready(thumb, pixels(&pb))
 }
 
-/// Thumbnails per second over the files in `$RFILES_BENCH_DIR`, two workers like the app: helper run (through
+/// Thumbnails per second over the files in `$RFILES_BENCH_DIR`, as many workers as the app: helper run (through
 /// bwrap unless `RFILES_BENCH_DIRECT` is set; in this process with `RFILES_BENCH_IN_PROCESS`), check, metadata
 /// and atomic write, as `process` does. Run with a private `XDG_CACHE_HOME`:
 /// `cargo test --release thumb_bench -- --ignored --nocapture`.
@@ -301,7 +307,7 @@ mod thumb_bench {
     #[ignore]
     fn thumb_bench() {
         let Ok(dir) = std::env::var("RFILES_BENCH_DIR") else { return };
-        let mut jobs: Vec<Job> = std::fs::read_dir(dir)
+        let jobs: Vec<Job> = std::fs::read_dir(dir)
             .unwrap()
             .flatten()
             .map(|e| {
@@ -313,7 +319,6 @@ mod thumb_bench {
             })
             .collect();
         let n = jobs.len();
-        let second = jobs.split_off(n / 2);
         // The rfiles binary next to this test binary (target/<profile>/deps/..)
         let exe = std::env::current_exe().unwrap().parent().unwrap().parent().unwrap().join("rfiles");
         let direct = std::env::var_os("RFILES_BENCH_DIRECT").is_some();
@@ -338,10 +343,11 @@ mod thumb_bench {
             write_atomic(&pb, &dir, &dir.join(thumb_name(&j.uri)), &opts).is_ok()
         };
         let start = std::time::Instant::now();
+        let next = AtomicU64::new(0);
+        let take = || std::iter::from_fn(|| jobs.get(next.fetch_add(1, Ordering::Relaxed) as usize));
         let ready = std::thread::scope(|s| {
-            let a = s.spawn(|| jobs.iter().filter(|j| one(j)).count());
-            let b = s.spawn(|| second.iter().filter(|j| one(j)).count());
-            a.join().unwrap() + b.join().unwrap()
+            let runs: Vec<_> = (0..workers()).map(|_| s.spawn(|| take().filter(|j| one(j)).count())).collect();
+            runs.into_iter().map(|r| r.join().unwrap()).sum::<usize>()
         });
         let secs = start.elapsed().as_secs_f64();
         println!("BENCH {ready}/{n} ready in {secs:.2} s: {:.1} thumbnails/s", n as f64 / secs);
@@ -1538,7 +1544,7 @@ fn pump() {
     UI.with(|ui| {
         let mut ui = ui.borrow_mut();
         ui.pump_scheduled = false;
-        let free = MAX_OUTSTANDING.saturating_sub(ui.outstanding);
+        let free = max_outstanding().saturating_sub(ui.outstanding);
         if free == 0 || ui.wanted.is_empty() {
             return;
         }
