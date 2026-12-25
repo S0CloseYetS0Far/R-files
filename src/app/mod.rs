@@ -237,8 +237,8 @@ pub struct App {
     sorter: gtk::CustomSorter,
     /// Set while the model is already in its order (Recent Downloads): the sorter keeps it
     keep_order: Rc<Cell<bool>>,
-    /// Watches Downloads while Recent Downloads is shown, so new downloads appear
-    downloads_monitor: RefCell<Option<gio::FileMonitor>>,
+    /// Watch Downloads and the other folders downloads were saved to while Recent Downloads is shown, so new downloads appear
+    downloads_monitors: RefCell<Vec<gio::FileMonitor>>,
     /// Set when this window is a Save / Open dialog for another app
     picker: RefCell<Option<Rc<picker::Picker>>>,
 }

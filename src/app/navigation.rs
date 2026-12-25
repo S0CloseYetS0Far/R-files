@@ -101,7 +101,7 @@ impl App {
             self.sorter.changed(gtk::SorterChange::Different);
         }
         if !keep {
-            *self.downloads_monitor.borrow_mut() = None;
+            self.downloads_monitors.borrow_mut().clear();
         }
 
         let new_query = match &loc {
@@ -131,10 +131,10 @@ impl App {
             Loc::RecentDownloads => {
                 let store = gio::ListStore::new::<gio::FileInfo>();
                 if let Some(dir) = crate::util::downloads_dir() {
-                    store.extend_from_slice(&crate::util::recent_downloads(&dir, RECENT_DOWNLOADS));
-                    if self.downloads_monitor.borrow().is_none() {
-                        self.watch_downloads(&dir);
-                    }
+                    let saved = crate::config::read_saved(&crate::config::saved_list()).unwrap_or_default();
+                    // Before listing, so nothing that finishes in between is missed
+                    self.watch_downloads(&dir, &saved);
+                    store.extend_from_slice(&crate::util::recent_downloads(&dir, &saved, RECENT_DOWNLOADS));
                 }
                 self.filter_model.set_model(Some(&store));
                 self.up_btn.set_sensitive(true);
@@ -231,24 +231,33 @@ impl App {
         self.cancel_search();
     }
 
-    /// Reloads Recent Downloads when a file appears in, leaves or is renamed in Downloads
-    /// (a finished download is renamed from its .crdownload or .part name).
-    fn watch_downloads(self: &Rc<Self>, dir: &gio::File) {
-        let Ok(mon) = dir.monitor_directory(gio::FileMonitorFlags::WATCH_MOVES, None::<&gio::Cancellable>) else {
-            return;
-        };
-        let a = Rc::downgrade(self);
-        mon.connect_changed(move |_, _, _, ev| {
-            use gio::FileMonitorEvent as E;
-            if !matches!(ev, E::Created | E::Deleted | E::MovedIn | E::MovedOut | E::Renamed) {
-                return;
+    /// Reloads Recent Downloads when a file appears in, leaves or is renamed in Downloads or a folder of the
+    /// `saved` files (a finished download is renamed from its .crdownload or .part name), or when that list changes.
+    fn watch_downloads(self: &Rc<Self>, dir: &gio::File, saved: &[String]) {
+        let mut dirs = vec![dir.clone()];
+        for d in saved.iter().filter_map(|u| gio::File::for_uri(u).parent()) {
+            if !dirs.iter().any(|x| x.equal(&d)) {
+                dirs.push(d);
             }
-            let Some(a) = a.upgrade() else { return };
-            if matches!(a.current_loc(), Loc::RecentDownloads) {
-                a.reload();
-            }
-        });
-        *self.downloads_monitor.borrow_mut() = Some(mon);
+        }
+        let (flags, none) = (gio::FileMonitorFlags::WATCH_MOVES, None::<&gio::Cancellable>);
+        let list = gio::File::for_path(crate::config::saved_list()).monitor_file(flags, none);
+        let monitors = dirs.iter().map(|d| d.monitor_directory(flags, none)).chain([list]).flatten();
+        let monitors: Vec<_> = monitors.collect();
+        for mon in &monitors {
+            let a = Rc::downgrade(self);
+            mon.connect_changed(move |_, _, _, ev| {
+                use gio::FileMonitorEvent as E;
+                if !matches!(ev, E::Created | E::Deleted | E::MovedIn | E::MovedOut | E::Renamed) {
+                    return;
+                }
+                let Some(a) = a.upgrade() else { return };
+                if matches!(a.current_loc(), Loc::RecentDownloads) {
+                    a.reload();
+                }
+            });
+        }
+        *self.downloads_monitors.borrow_mut() = monitors;
     }
 
     pub(crate) fn reload(self: &Rc<Self>) {

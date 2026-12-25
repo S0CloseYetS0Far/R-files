@@ -354,7 +354,7 @@ pub fn build(gapp: &gtk::Application, start: gio::File) -> Rc<App> {
         sort,
         sorter,
         keep_order,
-        downloads_monitor: RefCell::new(None),
+        downloads_monitors: RefCell::default(),
         picker: RefCell::new(None),
     });
 

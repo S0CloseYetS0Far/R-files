@@ -498,26 +498,26 @@ pub fn downloads_dir() -> Option<gio::File> {
     (p != glib::home_dir() && p.is_dir()).then(|| gio::File::for_path(p))
 }
 
-/// The newest `limit` entries directly in `dir`, newest first. Hidden files and downloads
-/// still in progress (Chromium's .crdownload, Firefox's .part) are left out.
+/// The newest `limit` of the entries directly in `dir` and the `saved` files (URIs, from any folder), newest
+/// first. Hidden files and downloads still in progress (Chromium's .crdownload, Firefox's .part) are left out.
 // shortcut: lists the folder on the UI thread, fine for a Downloads folder of a few thousand files; move to a thread if that's slow
-pub fn recent_downloads(dir: &gio::File, limit: usize) -> Vec<gio::FileInfo> {
-    let Ok(en) = dir.enumerate_children(ATTRS, gio::FileQueryInfoFlags::NONE, None::<&gio::Cancellable>) else {
-        return Vec::new();
-    };
-    let mut v: Vec<gio::FileInfo> = en
-        .flatten()
-        .filter(|i| {
-            let name = i.name();
-            let name = name.to_string_lossy();
-            !i.is_hidden() && ![".crdownload", ".part", ".download"].iter().any(|s| name.ends_with(s))
-        })
-        .collect();
-    v.sort_by(|a, b| modified_of(b).cmp(&modified_of(a)).then_with(|| a.name().cmp(&b.name())));
-    v.truncate(limit);
+pub fn recent_downloads(dir: &gio::File, saved: &[String], limit: usize) -> Vec<gio::FileInfo> {
+    let mut v: Vec<gio::FileInfo> = dir
+        .enumerate_children(ATTRS, gio::FileQueryInfoFlags::NONE, None::<&gio::Cancellable>)
+        .map(|en| en.flatten().collect())
+        .unwrap_or_default();
     for i in &v {
         i.set_attribute_object("standard::file", &dir.child(i.name()));
     }
+    let elsewhere = saved.iter().map(|u| gio::File::for_uri(u)).filter(|f| !f.has_parent(Some(dir)));
+    v.extend(infos_store(elsewhere).iter::<gio::FileInfo>().flatten());
+    v.retain(|i| {
+        let name = i.name();
+        let name = name.to_string_lossy();
+        !i.is_hidden() && ![".crdownload", ".part", ".download"].iter().any(|s| name.ends_with(s))
+    });
+    v.sort_by(|a, b| modified_of(b).cmp(&modified_of(a)).then_with(|| a.name().cmp(&b.name())));
+    v.truncate(limit);
     v
 }
 
@@ -572,12 +572,22 @@ mod location_tests {
         }
         std::fs::File::open(dir.join("folder")).unwrap().set_modified(now - std::time::Duration::from_secs(50)).unwrap();
         let names = |limit| -> Vec<String> {
-            recent_downloads(&gio::File::for_path(&dir), limit).iter().map(|i| i.name().to_string_lossy().into_owned()).collect()
+            recent_downloads(&gio::File::for_path(&dir), &[], limit).iter().map(|i| i.name().to_string_lossy().into_owned()).collect()
         };
         assert_eq!(names(10), ["new.zip", "folder", "mid.png", "old.pdf"]);
         assert_eq!(names(2), ["new.zip", "folder"]);
-        let first = &recent_downloads(&gio::File::for_path(&dir), 1)[0];
+        let first = &recent_downloads(&gio::File::for_path(&dir), &[], 1)[0];
         assert_eq!(item_file(first).path().unwrap(), dir.join("new.zip"));
+
+        // Files saved to other folders are sorted in; one in the folder itself is listed once, a deleted one not at all
+        let other = dir.join("folder/tutorial.pdf");
+        std::fs::File::create(&other).unwrap().set_modified(now - std::time::Duration::from_secs(5)).unwrap();
+        std::fs::File::open(dir.join("folder")).unwrap().set_modified(now - std::time::Duration::from_secs(50)).unwrap();
+        let saved = [&other, &dir.join("new.zip"), &dir.join("folder/gone.pdf")].map(|p| gio::File::for_path(p).uri().to_string());
+        let all = recent_downloads(&gio::File::for_path(&dir), &saved, 10);
+        assert_eq!(item_file(&all[0]).path().unwrap(), other);
+        assert_eq!(all.iter().filter(|i| i.name().to_string_lossy() == "new.zip").count(), 1);
+        assert_eq!(all.len(), 5);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

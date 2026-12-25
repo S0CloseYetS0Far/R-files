@@ -72,6 +72,31 @@ fn read_file(dir: &std::path::Path, name: &str) -> std::io::Result<Option<String
     }
 }
 
+/// Where the files other apps saved through RFiles's Save dialog are listed, newest first, for Recent Downloads.
+/// Not part of `Config`: the dialog is its own process, and a window would write its older copy back.
+pub fn saved_list() -> PathBuf {
+    dir().join("saved")
+}
+
+pub fn read_saved(list: &std::path::Path) -> std::io::Result<Vec<String>> {
+    match std::fs::read_to_string(list) {
+        Ok(t) => Ok(read_lines(&t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Puts `uris` at the top of the saved list, which keeps the last 100.
+pub fn remember_saved(list: &std::path::Path, uris: &[String]) -> std::io::Result<()> {
+    let mut all = uris.to_vec();
+    all.extend(read_saved(list)?.into_iter().filter(|u| !uris.contains(u)));
+    all.truncate(100);
+    if let Some(d) = list.parent() {
+        std::fs::create_dir_all(d)?;
+    }
+    write_atomic(list, &all.join("\n"))
+}
+
 fn read_lines(text: &str) -> Vec<String> {
     text.lines()
         .map(str::trim)
@@ -301,6 +326,20 @@ mod atomic_save_tests {
         assert_eq!(read(&t.0, "pins"), "file:///new");
         // A new failure after one that worked is reported again
         assert!(c.report_once(Some("x".into())).is_some());
+    }
+
+    #[test]
+    fn saved_files_newest_first_once_each() {
+        let t = Tmp::new("saved");
+        let list = t.0.join("rfiles/saved");
+        assert!(super::read_saved(&list).unwrap().is_empty());
+        for u in ["file:///a", "file:///b", "file:///a"] {
+            super::remember_saved(&list, &[u.to_string()]).unwrap();
+        }
+        assert_eq!(super::read_saved(&list).unwrap(), ["file:///a", "file:///b"]);
+        let many: Vec<String> = (0..100).map(|i| format!("file:///{i}")).collect();
+        super::remember_saved(&list, &many).unwrap();
+        assert_eq!(super::read_saved(&list).unwrap(), many);
     }
 
     #[test]

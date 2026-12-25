@@ -189,6 +189,7 @@ fn handle_request(conn: &gio::DBusConnection, method: &str, params: &glib::Varia
 
     let conn2 = conn.clone();
     let save_files = ask.save_files;
+    let saving = ask.open.is_none() || !save_files.is_empty();
     let done: app::PickDone = Box::new(move |chosen| {
         if let Some(id) = reg {
             let _ = conn2.unregister_object(id);
@@ -196,7 +197,13 @@ fn handle_request(conn: &gio::DBusConnection, method: &str, params: &glib::Varia
         let results = glib::VariantDict::new(None);
         let code = match chosen {
             Some(files) => {
-                results.insert_value("uris", &result_uris(&files, &save_files).to_variant());
+                let uris = result_uris(&files, &save_files);
+                if saving {
+                    if let Err(e) = crate::config::remember_saved(&crate::config::saved_list(), &uris) {
+                        eprintln!("rfiles: couldn't add to Recent Downloads: {e}");
+                    }
+                }
+                results.insert_value("uris", &uris.to_variant());
                 OK
             }
             None => CANCELLED,
